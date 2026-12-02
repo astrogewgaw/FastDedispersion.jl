@@ -7,12 +7,19 @@ function bench(name, nchans, nsamps, f_min, f_max, tsamp, dt_max)
     x = randn(Float32, nsamps, nchans)
     println("$name: $nchans channels × $nsamps samples → $(dt_max + 1) trials, ",
             "$(Threads.nthreads()) thread(s)")
-    for mode in (:valid, :full), box in (true, false)
-        f = FDMT(FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dt_max; mode); box_smearing = box)
-        out = Matrix{Float32}(undef, output_nsamps(f), ndms(f))
-        t = best(() -> dedisperse!(out, f, x))
-        println("  FDMT, mode = :$(rpad(mode, 5)) box = $(rpad(box, 5)): ", round(t, digits = 3),
-                " s (", round(nsamps * tsamp / t, digits = 1), "× real time)")
+    report(name, t) = println("  ", rpad(name, 38), round(t, digits = 3), " s (",
+                              round(nsamps * tsamp / t, digits = 1), "× real time)")
+    for mode in (:valid, :full)
+        p = FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dt_max; mode)
+        out = Matrix{Float32}(undef, output_nsamps(p), ndms(p))
+        for box in (true, false)
+            f = FDMT(p; box_smearing = box)
+            report("FDMT, :$mode, box = $box", best(() -> dedisperse!(out, f, x)))
+        end
+        for frac in (true, false)
+            f = FDMTFFT(p; fractional = frac)
+            report("FDMT-FFT, :$mode, fractional = $frac", best(() -> dedisperse!(out, f, x)))
+        end
     end
 end
 
