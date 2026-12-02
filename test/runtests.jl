@@ -2,6 +2,7 @@ using Test
 using Random
 using FastDedispersion
 const FD = FastDedispersion
+const EST = FD.FFTW.ESTIMATE   # quick FFT plans for the many test engines
 
 # The SIGPROC file stores channels from the highest frequency down: reverse
 # them, and put time first (nsamps × nchans).
@@ -166,7 +167,7 @@ end
         x = randn(Xoshiro(4), Float32, 1500, 64)
         p = FDMTPlan(1200, 1600, 64, 1500, 1e-3, 300; dt_min = -30, mode)
         for box in (true, false)
-            y = dedisperse(FDMTFFT(p; box_smearing = box, fractional = false), x)
+            y = dedisperse(FDMTFFT(p; box_smearing = box, fractional = false, flags = EST), x)
             t = dedisperse(FDMT(p; box_smearing = box), x)
             # The time-domain FDMT's :full extension past the block is partial;
             # the Fourier one is the whole linear transform.
@@ -182,13 +183,13 @@ end
     @testset "FDMT-FFT, streaming" begin
         nb, n = 4, 2000
         x = randn(Xoshiro(6), Float32, nb * n, 64)
-        long = dedisperse(FDMTFFT(FDMTPlan(1200, 1600, 64, nb * n, 1e-3, 500); fractional = false), x)
-        f = FDMTFFT(FDMTPlan(1200, 1600, 64, n, 1e-3, 500); fractional = false)
+        long = dedisperse(FDMTFFT(FDMTPlan(1200, 1600, 64, nb * n, 1e-3, 500); fractional = false, flags = EST), x)
+        f = FDMTFFT(FDMTPlan(1200, 1600, 64, n, 1e-3, 500); fractional = false, flags = EST)
         blocks = reduce(vcat, [dedisperse(f, x[(b-1)*n+1:b*n, :]) for b = 1:nb])
         @test blocks ≈ long rtol = 1e-5
         @test dedisperse(reset!(f), x[1:n, :]) ≈ long[1:n, :] rtol = 1e-5
         # Long blocks are transformed in overlap-save segments.
-        g = FDMTFFT(FDMTPlan(1200, 1600, 64, 65536, 1e-3, 500); fractional = false)
+        g = FDMTFFT(FDMTPlan(1200, 1600, 64, 65536, 1e-3, 500); fractional = false, flags = EST)
         @test g.nseg > 1
         y = dedisperse(g, randn(Xoshiro(7), Float32, 65536, 64))
         @test size(y) == (65536, 501)
@@ -197,9 +198,9 @@ end
     @testset "FDMT-FFT, fractional delays" begin
         nchans, n = 64, 4096
         p = FDMTPlan(1200, 1600, nchans, n, 1e-3, 400)
-        f = FDMTFFT(p)
+        f = FDMTFFT(p; flags = EST)
         @test output_latency(f) == 64 && output_latency(FDMT(p)) == 0
-        @test output_latency(FDMTFFT(FDMTPlan(1200, 1600, nchans, n, 1e-3, 400; mode = :full))) == 0
+        @test output_latency(FDMTFFT(FDMTPlan(1200, 1600, nchans, n, 1e-3, 400; mode = :full); flags = EST)) == 0
         # A pulse along the dispersion track of a trial: the fractional tree
         # finds it at that trial, 64 samples later (the latency).
         d, t₀ = 257, 1000
