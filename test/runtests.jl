@@ -127,6 +127,28 @@ end
         @test dedisperse(f, x[1:n, :]) == long[1:n, :]
     end
 
+    @testset "Level fusion ($mode)" for mode in (:valid, :full, :roll)
+        # Every fusion depth gives the same output, bit for bit: in :valid
+        # mode over several blocks, with partial tiles and delays longer
+        # than a tile and than a block.
+        for (nchans, n, dt_max, kw) in [(64, 1300, 300, (;)), (37, 700, 250, (dt_min = -60,)),
+                                        (128, 256, 900, (;))]
+            mode !== :valid && dt_max ≥ n && continue
+            p = FDMTPlan(1200, 1600, nchans, n, 1e-3, dt_max; mode, kw...)
+            xs = [randn(Xoshiro(b), Float32, n, nchans) for b = 1:(mode === :valid ? 3 : 1)]
+            for box in (true, false)
+                f₀ = FDMT(p; box_smearing = box, fuse = 0)
+                ref = [dedisperse(f₀, x) for x in xs]
+                for F = 1:p.niters
+                    f = FDMT(p; box_smearing = box, fuse = F)
+                    @test [dedisperse(f, x) for x in xs] == ref
+                end
+            end
+        end
+        @test 0 ≤ FDMT(FDMTPlan(1200, 1600, 1024, 4096, 1e-4, 800; mode)).fuse ≤ 10
+        @test_throws ArgumentError FDMT(FDMTPlan(1200, 1600, 64, 1000, 1e-3, 200; mode); fuse = :foo)
+    end
+
     @testset "FRB in frb.fil" begin
         x = readfil()
         p = FDMTPlan(300.0, 500.0, 128, size(x, 1), 1.31072e-3, collect(950.0:0.5:1050.0))
