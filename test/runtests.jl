@@ -35,19 +35,20 @@ function walk!(shifts, widths, p, ops, l, col, target)
     op.shifted == 0 || walk!(shifts, widths, p, ops, l - 1, op.shifted, target + op.delay)
 end
 
-# Row `d` of a cold :valid (or :full, truncated) transform, summed directly:
-# channel c contributes the mean of x[k - shift - s] for s = 0:width.
-function direct(p::FDMTPlan, x, d; box = true)
+# Row `d` of the transform of `x` (zero outside it), summed directly over
+# `nout` samples: channel c contributes the mean of x[k - shift - s] for
+# s = 0:width.
+function direct(p::FDMTPlan, x, d; box = true, nout = size(x, 1))
     shifts, widths = trace(p, d)
     n = size(x, 1)
-    y = zeros(Float64, n)
-    for c = 1:p.nchans, k = 1:n
+    at(j, c) = 1 ≤ j ≤ n ? Float64(x[j, c]) : 0.0
+    y = zeros(Float64, nout)
+    for c = 1:p.nchans, k = 1:nout
         if box
             w = FD.boxweight(widths[c] + 1)
-            y[k] += w * sum(j -> j ≥ 1 ? Float64(x[j, c]) : 0.0, k-shifts[c]-widths[c]:k-shifts[c])
+            y[k] += w * sum(j -> at(j, c), k-shifts[c]-widths[c]:k-shifts[c])
         else
-            j = k - shifts[c] - widths[c]
-            y[k] += j ≥ 1 ? x[j, c] : 0.0
+            y[k] += at(k - shifts[c] - widths[c], c)
         end
     end
     return y
@@ -137,6 +138,59 @@ end
         # Arrival at 500 MHz is 5 s; output times refer to f_min = 300 MHz.
         delay = FD.KDM * 1000 * (300.0^-2 - 500.0^-2)
         @test (t - 1) * 1.31072e-3 ≈ 5 + delay atol = 0.1
+    end
+
+    @testset "FDMT-FFT, integer delays ($mode)" for mode in (:valid, :full, :roll)
+        x = randn(Xoshiro(4), Float32, 1500, 64)
+        p = FDMTPlan(1200, 1600, 64, 1500, 1e-3, 300; dt_min = -30, mode)
+        for box in (true, false)
+            y = dedisperse(FDMTFFT(p; box_smearing = box, fractional = false), x)
+            t = dedisperse(FDMT(p; box_smearing = box), x)
+            # The time-domain FDMT's :full extension past the block is partial;
+            # the Fourier one is the whole linear transform.
+            @test y[1:1500, :] ≈ t[1:1500, :] rtol = 1e-5
+            if mode === :full
+                for d in (1, 31, 200, ndms(p))
+                    @test y[:, d] ≈ direct(p, x, d; box, nout = output_nsamps(p)) rtol = 1e-5
+                end
+            end
+        end
+    end
+
+    @testset "FDMT-FFT, streaming" begin
+        nb, n = 4, 2000
+        x = randn(Xoshiro(6), Float32, nb * n, 64)
+        long = dedisperse(FDMTFFT(FDMTPlan(1200, 1600, 64, nb * n, 1e-3, 500); fractional = false), x)
+        f = FDMTFFT(FDMTPlan(1200, 1600, 64, n, 1e-3, 500); fractional = false)
+        blocks = reduce(vcat, [dedisperse(f, x[(b-1)*n+1:b*n, :]) for b = 1:nb])
+        @test blocks ≈ long rtol = 1e-5
+        @test dedisperse(reset!(f), x[1:n, :]) ≈ long[1:n, :] rtol = 1e-5
+        # Long blocks are transformed in overlap-save segments.
+        g = FDMTFFT(FDMTPlan(1200, 1600, 64, 65536, 1e-3, 500); fractional = false)
+        @test g.nseg > 1
+        y = dedisperse(g, randn(Xoshiro(7), Float32, 65536, 64))
+        @test size(y) == (65536, 501)
+    end
+
+    @testset "FDMT-FFT, fractional delays" begin
+        nchans, n = 64, 4096
+        p = FDMTPlan(1200, 1600, nchans, n, 1e-3, 400)
+        f = FDMTFFT(p)
+        @test output_latency(f) == 64 && output_latency(FDMT(p)) == 0
+        @test output_latency(FDMTFFT(FDMTPlan(1200, 1600, nchans, n, 1e-3, 400; mode = :full))) == 0
+        # A pulse along the dispersion track of a trial: the fractional tree
+        # finds it at that trial, 64 samples later (the latency).
+        d, t₀ = 257, 1000
+        shifts, widths = trace(p, d)
+        x = zeros(Float32, n, nchans)
+        for c = 1:nchans
+            x[t₀-shifts[c]-widths[c]:t₀-shifts[c], c] .= 1
+        end
+        y = dedisperse(f, x)
+        t, d′ = Tuple(argmax(y))
+        @test abs(d′ - d) ≤ 2
+        @test abs(t - (t₀ + output_latency(f))) ≤ 2
+        @test maximum(y) ≈ maximum(dedisperse(FDMT(p), x)) rtol = 0.05
     end
 
     @testset "Engine" begin
