@@ -19,6 +19,21 @@ time-domain FDMT's, and so is the result (up to rounding).
 Level 0 is each channel's spectrum times a window: `W^(s k)` (a delay of `s`
 samples), or with box smearing the box sum `Σ_{u ≤ s} W^(u k)` times the box
 mean weight; `1/N` is folded in.
+
+Every frequency bin runs the same tree independently, so (as dmt's CPU
+engine) the spectrum is cut into tiles of 16 bins, and the whole tree runs
+one tile at a time in per-task buffers that stay in cache:
+
+  1. each channel is transformed once, and its spectrum scattered tile-major
+     in split layout (16 real parts, then 16 imaginary parts);
+  2. per tile, level 0 and every merge, out of two scratch buffers; the root
+     rows go to the output spectra;
+  3. each DM row is transformed back.
+
+The phasors of a tile, W^(s (k0 + j)) = W^(s k0) W^(s j), come from the exact
+twiddle table W^m times a small table W^(s j), j < 16. With fractional
+shifts each merge has its own table, and its anchor W^(s k0) is computed
+exactly at the first tile of a task and stepped by W^(16 s) after that.
 =#
 
 using FFTW: FFTW
@@ -27,7 +42,7 @@ using LinearAlgebra: mul!
 const GUARD = 64
 
 """
-    FDMTFFT(plan::FDMTPlan; box_smearing = true, fractional = true, T = Float32)
+    FDMTFFT(plan::FDMTPlan; box_smearing = true, fractional = true, T = Float32, flags = FFTW.MEASURE)
     FDMTFFT(f_min, f_max, nchans, nsamps, tsamp, dt_max_or_grid; box_smearing = true, fractional = true, mode = :valid, kw...)
 
 An FDMT engine that runs the tree in the Fourier domain, as dmt's FDMTFFT.
@@ -42,52 +57,115 @@ that of [`FDMT`](@ref) up to rounding.
 
 The FFT length depends on the mode: the block itself for `:roll`; the block
 and the history (`:valid`) or the delay support (`:full`) otherwise.
+
+`flags` are FFTW's planner flags. The default, `FFTW.MEASURE`, takes a few
+seconds per transform length to plan (once per session) and gives faster
+transforms; pass `FFTW.ESTIMATE` to build engines quickly.
 """
+const TILE = 16
+const BATCH = 16   # rows per batched FFT
+
+# Per-task scratch of the tile loop.
+struct TileWork{T}
+    a::Vector{T}               # tile-wide level buffers: rows of 2 TILE (re, im)
+    b::Vector{T}
+    s0::Vector{T}              # a group's level slices (depth-first lower levels)
+    s1::Vector{T}
+    q::Vector{T}               # integer-shift phasors W^(s (k0 + j)) of this tile
+    w0::Vector{T}              # level-0 windows of this tile, by |dt|
+    p::Vector{T}               # the phasors of one merge (level 1, fractional)
+    qd::Vector{ComplexF64}     # q in double precision
+    anchor::Vector{ComplexF64} # W^(s k0) of every merge (fractional)
+end
+
 struct FDMTFFT{T<:AbstractFloat,F,B}
     plan::FDMTPlan
     box::Bool
     fractional::Bool
     n::Int                            # FFT length (of a segment)
     nbins::Int
+    ntiles::Int
     overlap::Int                      # input history (valid mode)
     latency::Int
     nseg::Int                         # overlap-save segments per block
     hop::Int                          # output samples per segment
     skip::Int                         # transform sample of a segment's first output, minus 1
     zeros::Int                        # zeros before the history in the virtual input
-    shifts::Vector{Vector{Float64}}   # merge shifts, per level and op
-    twiddle::Vector{Complex{Float64}} # W^m = exp(-2πi m / N)
-    bufs::NTuple{2,Matrix{Complex{T}}}
+    shifts::Vector{Float64}           # merge shifts, all levels (index opbase[l] + i)
+    opbase::Vector{Int}
+    qmax::Int                         # largest integer shift with a phasor table row
+    s0max::Int                        # largest level-0 |dt|
+    twiddle::Vector{ComplexF64}       # W^m = exp(-2πi m / N)
+    rtab::Vector{ComplexF64}          # W^(s j), s ≤ qmax, j < TILE
+    frtab::Vector{T}                  # W^(shift j) of every merge, split (fractional)
+    frstep::Vector{ComplexF64}        # W^(TILE shift) of every merge (fractional)
+    spectra::Vector{T}                # [tile][channel][re, im]
+    aligned::Bool                     # spectra 64-byte aligned (for streaming stores)
+    outspec::Matrix{Complex{T}}       # nbins × ndms, padded to whole batches
+    l0chan::Vector{Int}               # channel of each level-0 column
+    l0shift::Vector{Int}              # |dt| of each level-0 column
+    fuse::Int                         # levels 1..fuse run depth-first per group
+    groups::Vector{Vector{UnitRange{Int}}} # groups[g][l + 1]: columns of group g at level l
     hist::Matrix{T}                   # last `overlap` samples of each channel
     fwd::F
     bwd::B
-    rscratch::Vector{Vector{T}}
-    cscratch::Vector{Vector{Complex{T}}}
-    wscratch::Vector{Vector{Complex{Float64}}}
+    rscratch::Vector{Matrix{T}}          # a batch of BATCH rows per task
+    cscratch::Vector{Matrix{Complex{T}}}
+    work::Vector{TileWork{T}}
 end
 
 function FDMTFFT(plan::FDMTPlan; box_smearing::Bool = true, fractional::Bool = true,
-                 T::Type{<:AbstractFloat} = Float32, flags = FFTW.ESTIMATE)
+                 T::Type{<:AbstractFloat} = Float32, flags = FFTW.MEASURE)
     p = plan
-    shifts, fsupport = mergeshifts(p, box_smearing, fractional)
+    levelshifts, fsupport = mergeshifts(p, box_smearing, fractional)
     n, nseg, hop, skip, nzeros, overlap, latency = geometry(p, fractional, fsupport)
     nbins = n ÷ 2 + 1
-    bufs = ntuple(b -> zeros(Complex{T}, nbins, maximum(p.ncols[b:2:end]; init = 0)), 2)
+    ntiles = cld(nbins, TILE)
+    opbase = cumsum([0; length.(levelshifts)[1:end-1]])
+    shifts = reduce(vcat, levelshifts)
+
     twiddle = [cispi(-2m / n) for m = 0:n-1]
+    s0max = maximum(g -> max(abs(first(g)), abs(last(g))), p.grids[1])
+    maxdelay = maximum(op -> Int(op.delay), Iterators.flatten(p.ops); init = 0)
+    qmax = fractional ? s0max : max(s0max, maxdelay)
+    rtab = [twiddle[mod(s * j, n)+1] for j = 0:TILE-1, s = 0:qmax] |> vec
+    frtab = T[]
+    if fractional
+        for sh in shifts
+            c = [cispi(-2 * rem(sh * j, n) / n) for j = 0:TILE-1]
+            append!(frtab, T.(real.(c)), T.(imag.(c)))
+        end
+    end
+    frstep = fractional ? [cispi(-2 * rem(TILE * sh, n) / n) for sh in shifts] : ComplexF64[]
+
+    fuse, groups, slice, upper = fftgroups(p)
     nt = Threads.nthreads()
-    rscratch = [zeros(T, n) for _ = 1:nt]
-    cscratch = [zeros(Complex{T}, nbins) for _ = 1:nt]
-    wscratch = [zeros(Complex{Float64}, nbins) for _ = 1:nt]
-    fwd = FFTW.plan_rfft(rscratch[1]; flags, num_threads = 1)
-    bwd = FFTW.plan_brfft(cscratch[1], n; flags, num_threads = 1)
+    work = [TileWork{T}(zeros(T, 2TILE * upper), zeros(T, 2TILE * upper),
+                        zeros(T, 2TILE * slice), zeros(T, 2TILE * slice),
+                        zeros(T, 2TILE * (qmax + 1)), zeros(T, 2TILE * (s0max + 1)), zeros(T, 2TILE),
+                        zeros(ComplexF64, TILE * (qmax + 1)),
+                        zeros(ComplexF64, fractional ? length(shifts) : 0)) for _ = 1:nt]
+    spectra = zeros(T, 2TILE * p.nchans * ntiles)
+    aligned = UInt(pointer(spectra)) % 64 == 0
+    # The inverse runs in place on whole batches of columns, which keeps each
+    # batch aligned as FFTW's plan expects.
+    outspec = zeros(Complex{T}, nbins, cld(ndms(p), BATCH) * BATCH)
+    l0chan = reduce(vcat, [fill(c, length(g)) for (c, g) in enumerate(p.grids[1])])
+    l0shift = reduce(vcat, [abs.(g) for g in p.grids[1]])
+    rscratch = [zeros(T, n, BATCH) for _ = 1:nt]
+    cscratch = [zeros(Complex{T}, nbins, BATCH) for _ = 1:nt]
+    fwd = FFTW.plan_rfft(rscratch[1], 1; flags, num_threads = 1)
+    bwd = FFTW.plan_brfft(cscratch[1], n, 1; flags, num_threads = 1)
     hist = zeros(T, overlap, p.nchans)
-    return FDMTFFT(p, box_smearing, fractional, n, nbins, overlap, latency, nseg, hop, skip,
-                   nzeros, shifts, twiddle, bufs, hist, fwd, bwd, rscratch, cscratch, wscratch)
+    return FDMTFFT(p, box_smearing, fractional, n, nbins, ntiles, overlap, latency, nseg, hop,
+                   skip, nzeros, shifts, opbase, qmax, s0max, twiddle, rtab, frtab, frstep, spectra,
+                   aligned,
+                   outspec, l0chan, l0shift, fuse, groups, hist, fwd, bwd, rscratch, cscratch, work)
 end
 
 function FDMTFFT(f_min, f_max, nchans::Integer, nsamps::Integer, tsamp, trials;
                  box_smearing::Bool = true, fractional::Bool = true,
-                 T::Type{<:AbstractFloat} = Float32, flags = FFTW.ESTIMATE, kw...)
+                 T::Type{<:AbstractFloat} = Float32, flags = FFTW.MEASURE, kw...)
     plan = FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, trials; kw...)
     return FDMTFFT(plan; box_smearing, fractional, T, flags)
 end
@@ -121,6 +199,26 @@ function geometry(p::FDMTPlan, fractional::Bool, fsupport)
     end
     seg = segments(nsingle, skip, support, guard, nout, sum(p.ncols), p.nchans, ndms(p))
     return seg..., overlap, latency
+end
+
+# Depth-first lower levels (dmt's FDMTFFT `build_groups`): levels 1..F run one
+# level-F sub-band at a time through scratch that stays in L1 (at most
+# MAX_SLICE rows per level of a group); of the depths allowed, the one with
+# the smallest tile-wide levels F..L. Returns F, the groups, the largest
+# group slice and the largest tile-wide level.
+const MAX_SLICE = 2048 ÷ TILE
+
+function fftgroups(p::FDMTPlan)
+    slice(f) = maximum(gr -> maximum(l -> length(gr[l+1]), 1:f-1; init = 0), fusedgroups(p, f))
+    best, upper = 1, typemax(Int)
+    for f = 1:p.niters
+        f > 1 && slice(f) > MAX_SLICE && break
+        u = maximum(p.ncols[f+1:end])
+        if u < upper
+            best, upper = f, u
+        end
+    end
+    return best, fusedgroups(p, best), max(slice(best), 1), upper
 end
 
 # Smallest even 7-smooth integer ≥ n (dmt's `next_fft_size`).
@@ -288,11 +386,11 @@ function dedisperse!(out::DenseMatrix{T}, f::FDMTFFT{T}, x::AbstractMatrix{<:Rea
         throw(DimensionMismatch("out is $(size(out)), expected $((output_nsamps(p), ndms(p)))."))
 
     for seg = 0:f.nseg-1
-        fft_level0!(f.bufs[1], f, x, seg * f.hop)
-        for l = 1:p.niters
-            fft_merge_level!(f.bufs[l%2+1], f.bufs[(l-1)%2+1], p.ops[l+1], f.shifts[l+1], f)
+        fft_forward!(f, x, seg * f.hop)
+        tchunks(f.ntiles, f.ntiles * p.ncols[end] * TILE) do range, task
+            run_tiles!(f, f.work[task], range)
         end
-        fft_inverse!(out, f, f.bufs[p.niters%2+1], seg * f.hop)
+        fft_inverse!(out, f, seg * f.hop)
     end
     # The history is the last `overlap` samples of [history | block].
     if f.overlap > 0
@@ -327,112 +425,219 @@ function tchunks(f, n::Integer, work::Integer)
     return nothing
 end
 
-# Level 0: each channel's segment of v = [zeros | history | block | zeros]
-# (from sample p0 on) is transformed once, and each of its rows is the
-# spectrum times its window.
-function fft_level0!(buf::Matrix{Complex{T}}, f::FDMTFFT{T}, x, p0) where {T}
+# Each channel's segment of v = [zeros | history | block | zeros] (from
+# sample p0 on), transformed BATCH channels at a time and scattered into the
+# tile-major spectra (a batch fills a contiguous run of each tile).
+function fft_forward!(f::FDMTFFT{T}, x, p0) where {T}
     p = f.plan
-    n, nb, ov, ns, z₀ = f.n, f.nbins, f.overlap, p.nsamps, f.zeros
-    norm = 1 / n
-    tchunks(p.nchans, p.ncols[1] * nb) do range, ch
-        r, z, w = f.rscratch[ch], f.cscratch[ch], f.wscratch[ch]
-        for c in range
+    n, nb, ov, ns, z₀, nch = f.n, f.nbins, f.overlap, p.nsamps, f.zeros, p.nchans
+    nbatch = cld(nch, BATCH)
+    tchunks(nbatch, nch * n) do range, task
+        r, z = f.rscratch[task], f.cscratch[task]
+        spec = f.spectra
+        for bt in range
+            c₁ = (bt - 1) * BATCH + 1
+            cs = c₁:min(c₁ + BATCH - 1, nch)
             fill!(r, zero(T))
-            # v[i] (0-based): history at z₀ + (0:ov-1), block at z₀ + ov + (0:ns-1).
-            @inbounds for i = max(z₀, p0):min(z₀ + ov, p0 + n)-1
-                r[i-p0+1] = f.hist[i-z₀+1, c]
-            end
-            @inbounds for i = max(z₀ + ov, p0):min(z₀ + ov + ns, p0 + n)-1
-                r[i-p0+1] = x[i-z₀-ov+1, c]
+            for (b, c) in enumerate(cs)
+                # v[i] (0-based): history at z₀ + (0:ov-1), block at z₀ + ov + (0:ns-1).
+                @inbounds for i = max(z₀, p0):min(z₀ + ov, p0 + n)-1
+                    r[i-p0+1, b] = f.hist[i-z₀+1, c]
+                end
+                @inbounds for i = max(z₀ + ov, p0):min(z₀ + ov + ns, p0 + n)-1
+                    r[i-p0+1, b] = x[i-z₀-ov+1, c]
+                end
             end
             mul!(z, f.fwd, r)
+            # Whole tiles are streamed to the spectra; the last, partial one
+            # is copied.
+            nfull = nb ÷ TILE
+            @inbounds for t = 1:f.ntiles
+                k0 = (t - 1) * TILE
+                nk = min(TILE, nb - k0)
+                for (b, c) in enumerate(cs)
+                    base = ((t - 1) * nch + (c - 1)) * 2TILE
+                    if t ≤ nfull && T === Float32 && f.aligned
+                        tile_splitnt!(spec, base, z, k0 + 1, b)
+                        continue
+                    end
+                    for j = 1:nk
+                        zk = z[k0+j, b]
+                        spec[base+j] = real(zk)
+                        spec[base+TILE+j] = imag(zk)
+                    end
+                end
+            end
+            streamfence()
+        end
+    end
+end
 
-            g = p.grids[1][c]
-            o = p.offsets[1][c]
-            if f.box
-                # Box sums Σ_{u ≤ s} W^(u k), extended one width at a time.
-                fill!(w, 0)
-                for s = 0:maximum(abs, g)
-                    addphasor!(w, f.twiddle, s)
-                    scale = norm * boxweight(s + 1)
-                    for r₁ in (rowof(g, s), s == 0 ? 0 : rowof(g, -s))
-                        r₁ == 0 && continue
-                        col = view(buf, :, o + r₁ - 1)
-                        @inbounds for k = 1:nb
-                            col[k] = Complex{T}(z[k] * w[k] * scale)
-                        end
-                    end
+# The whole tree, one tile of TILE bins at a time, for tiles `range`.
+function run_tiles!(f::FDMTFFT{T}, w::TileWork{T}, range) where {T}
+    isempty(range) && return
+    p = f.plan
+    n, nch = f.n, p.nchans
+    if f.fractional
+        # Anchors W^(shift k0) at the first tile, exact; stepped after that.
+        k0 = (first(range) - 1) * TILE
+        @inbounds for i in eachindex(f.shifts)
+            w.anchor[i] = cispi(-2 * rem(f.shifts[i] * k0, n) / n)
+        end
+    end
+    for t in range
+        k0 = (t - 1) * TILE
+        tile_tables!(f, w, k0)
+        spec = f.spectra
+        sbase = (t - 1) * nch * 2TILE
+        # Levels 1..F depth-first, one group at a time in L1-sized slices;
+        # level F lands in the tile-wide buffer.
+        upper = w.a
+        for gr in f.groups
+            prev, cur = w.s0, w.s1
+            for l = 1:f.fuse
+                last = l == f.fuse
+                dst, dbase = last ? (upper, 1) : (cur, first(gr[l+1]))
+                if l == 1
+                    tile_level1!(f, w, gr[2], dst, dbase, spec, sbase)
+                else
+                    tile_merges!(f, w, l, gr[l+1], dst, dbase, prev, first(gr[l]))
                 end
-            else
-                for (r₁, dt) in enumerate(g)
-                    col = view(buf, :, o + r₁ - 1)
-                    m, step = 0, mod(abs(dt), n)
-                    @inbounds for k = 1:nb
-                        col[k] = Complex{T}(z[k] * f.twiddle[m+1] * norm)
-                        m += step
-                        m ≥ n && (m -= n)
-                    end
-                end
+                prev, cur = cur, prev
+            end
+        end
+        # Levels F+1..L tile-wide.
+        cur, nxt = w.a, w.b
+        for l = f.fuse+1:p.niters
+            tile_merges!(f, w, l, 1:p.ncols[l+1], nxt, 1, cur, 1)
+            cur, nxt = nxt, cur
+        end
+        # Root rows to the output spectra.
+        nk = min(TILE, f.nbins - k0)
+        @inbounds for d = 1:ndms(p)
+            b = (d - 1) * 2TILE
+            for j = 1:nk
+                f.outspec[k0+j, d] = Complex{T}(cur[b+j], cur[b+TILE+j])
+            end
+        end
+        if f.fractional
+            @inbounds for i in eachindex(f.shifts)
+                w.anchor[i] *= f.frstep[i]
             end
         end
     end
 end
 
-# w[k] += W^(s k)
-function addphasor!(w, twiddle, s)
-    n = length(twiddle)
-    m, step = 0, mod(s, n)
-    @inbounds for k in eachindex(w)
-        w[k] += twiddle[m+1]
+# The integer-shift phasors W^(s (k0 + j)) and the level-0 windows of a tile.
+function tile_tables!(f::FDMTFFT{T}, w::TileWork{T}, k0) where {T}
+    n = f.n
+    m, step = 0, mod(k0, n)
+    @inbounds for s = 0:f.qmax
+        tw = f.twiddle[m+1]
+        for j = 1:TILE
+            c = tw * f.rtab[s*TILE+j]
+            w.qd[s*TILE+j] = c
+            w.q[s*2TILE+j] = real(c)
+            w.q[s*2TILE+TILE+j] = imag(c)
+        end
         m += step
         m ≥ n && (m -= n)
     end
-end
-
-function fft_merge_level!(dst::Matrix{Complex{T}}, src, ops, shifts, f::FDMTFFT{T}) where {T}
-    nb, n = f.nbins, f.n
-    tforeach(length(ops), length(ops) * nb) do i
-        op = @inbounds ops[i]
-        o = view(dst, :, op.out)
-        r = view(src, :, op.ref)
-        if op.shifted == 0
-            copyto!(o, r)
-            return
-        end
-        h = view(src, :, op.shifted)
-        s = @inbounds shifts[i]
-        if !f.fractional || isinteger(s)
-            # Whole samples: exact phasors from the table.
-            m, step = 0, mod(Int(s), n)
-            @inbounds for k = 1:nb
-                o[k] = muladd(h[k], Complex{T}(f.twiddle[m+1]), r[k])
-                m += step
-                m ≥ n && (m -= n)
+    norm = 1 / n
+    @inbounds for j = 1:TILE
+        acc = zero(ComplexF64)
+        for s = 0:f.s0max
+            qs = w.qd[s*TILE+j]
+            c = if f.box
+                acc += qs
+                acc * (norm * boxweight(s + 1))
+            else
+                qs * norm
             end
-        else
-            # Fractional: a phasor recurrence, re-anchored every 64 bins.
-            step = cispi(-2s / n)
-            @inbounds for k₀ = 0:64:nb-1
-                ph = cispi(-2 * rem(k₀ * s, n) / n)
-                for k = k₀+1:min(k₀ + 64, nb)
-                    o[k] = muladd(h[k], Complex{T}(ph), r[k])
-                    ph *= step
-                end
-            end
+            w.w0[s*2TILE+j] = real(c)
+            w.w0[s*2TILE+TILE+j] = imag(c)
         end
     end
 end
 
-# Output samples o0 + (1:cnt) of every trial, from transform sample skip + 1.
-function fft_inverse!(out, f::FDMTFFT{T}, buf, o0) where {T}
+# The level-1 merges `cols` of a tile into `dst` (column c at row c - dbase),
+# their level-0 inputs formed from the channel spectra and windows.
+function tile_level1!(f::FDMTFFT{T}, w::TileWork{T}, cols, dst, dbase, spec, specbase) where {T}
+    ops = f.plan.ops[2]
+    base = f.opbase[2]
+    @inbounds for i in cols
+        op = ops[i]
+        o = (op.out - dbase) * 2TILE
+        xr = specbase + (f.l0chan[op.ref] - 1) * 2TILE
+        wr = f.l0shift[op.ref] * 2TILE
+        if op.shifted == 0
+            tile_cmul!(dst, o, spec, xr, w.w0, wr)
+            continue
+        end
+        xh = specbase + (f.l0chan[op.shifted] - 1) * 2TILE
+        wh = f.l0shift[op.shifted] * 2TILE
+        if f.fractional
+            a = w.anchor[base+i]
+            phasor16!(w.p, T(real(a)), T(imag(a)), f.frtab, (base + i - 1) * 2TILE)
+            tile_cmaddl1!(dst, o, spec, xr, w.w0, wr, spec, xh, w.w0, wh, w.p, 0)
+        else
+            tile_cmaddl1!(dst, o, spec, xr, w.w0, wr, spec, xh, w.w0, wh, w.q, Int(op.delay) * 2TILE)
+        end
+    end
+end
+
+# The level-l (l ≥ 2) merges `cols` of a tile, into `dst` (column c at row
+# c - dbase) from `src` (column c at row c - sbase).
+function tile_merges!(f::FDMTFFT{T}, w::TileWork{T}, l, cols, dst, dbase, src, sbase) where {T}
+    ops = f.plan.ops[l+1]
+    base = f.opbase[l+1]
+    @inbounds for i in cols
+        op = ops[i]
+        o = (op.out - dbase) * 2TILE
+        r = (op.ref - sbase) * 2TILE
+        if op.shifted == 0
+            copyto!(dst, o + 1, src, r + 1, 2TILE)
+            continue
+        end
+        h = (op.shifted - sbase) * 2TILE
+        if f.fractional
+            a = w.anchor[base+i]
+            tile_cmaddfrac!(dst, o, src, r, src, h, f.frtab, (base + i - 1) * 2TILE,
+                            T(real(a)), T(imag(a)))
+        else
+            tile_cmadd!(dst, o, src, r, src, h, w.q, Int(op.delay) * 2TILE)
+        end
+    end
+end
+
+# p = a ⋅ W^(shift j), j < TILE (split layout), from a merge's table.
+@inline function phasor16!(p, ar, ai, fr, fo)
+    @inbounds @simd for j = 1:TILE
+        wr, wi = fr[fo+j], fr[fo+TILE+j]
+        p[j] = ar * wr - ai * wi
+        p[TILE+j] = ar * wi + ai * wr
+    end
+end
+
+# Output samples o0 + (1:cnt) of every trial, from transform sample skip + 1:
+# the output spectra are transformed in place, BATCH trials at a time.
+function fft_inverse!(out, f::FDMTFFT{T}, o0) where {T}
     nd = size(out, 2)
     cnt = min(f.hop, size(out, 1) - o0)
-    tchunks(nd, nd * f.n) do range, ch
-        r, z = f.rscratch[ch], f.cscratch[ch]
-        for d in range
-            copyto!(z, view(buf, :, d))   # c2r overwrites its input
-            mul!(r, f.bwd, z)
-            copyto!(view(out, :, d), o0 + 1, r, f.skip + 1, cnt)
+    nbatch = cld(nd, BATCH)
+    tchunks(nbatch, nd * f.n) do range, task
+        r = f.rscratch[task]
+        for bt in range
+            d₁ = (bt - 1) * BATCH + 1
+            mul!(r, f.bwd, view(f.outspec, :, d₁:d₁+BATCH-1))   # overwrites its input
+            for (b, d) in enumerate(d₁:min(d₁ + BATCH - 1, nd))
+                if out isa Matrix{Float32} && T === Float32
+                    streamcopy!(vec(out), (d - 1) * size(out, 1) + o0, vec(r), (b - 1) * f.n + f.skip, cnt)
+                else
+                    copyto!(view(out, :, d), o0 + 1, view(r, :, b), f.skip + 1, cnt)
+                end
+            end
+            streamfence()
         end
     end
 end
