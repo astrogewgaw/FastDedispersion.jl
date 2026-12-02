@@ -1,0 +1,19 @@
+# Python environment for compare_dmt.jl, managed by CondaPkg.jl.
+#
+# dmtlib (https://github.com/pravirkr/dmt) is not on PyPI: it is built from
+# source here. conda-forge provides the build toolchain, as in dmt's own
+# environment.yml. The pin to a dmt commit keeps CI reproducible; bump it
+# deliberately to follow dmt.
+channels = ["conda-forge"]
+
+[deps]
+python = ">=3.12,<3.13"
+numpy = ""
+compilers = ""
+cmake = ">=3.21"
+ninja = ""
+fftw = ""
+pkg-config = ""
+
+[pip.deps]
+dmtlib = "@ https://github.com/pravirkr/dmt/archive/714bb3d5d9acd1a0c32ee6ba652013487d8653f7.tar.gz"
