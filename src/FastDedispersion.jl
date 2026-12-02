@@ -1,8 +1,10 @@
 module FastDedispersion
 
-export FDMT, FDMTPlan, dedisperse, dedisperse!, dms, dts, ndms, output_nsamps, reset!
+export FDMT, FDMTFFT, FDMTPlan, dedisperse, dedisperse!, dms, dts, ndms, output_latency,
+       output_nsamps, reset!
 
 include("plan.jl")
 include("fdmt.jl")
+include("fdmt_fft.jl")
 
 end

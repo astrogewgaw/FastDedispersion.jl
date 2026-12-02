@@ -121,6 +121,7 @@ struct FDMTPlan
     tree::Vector{Vector{TreeNode}}    # tree[l + 1]: nodes of level l
     grids::Vector{Vector{Vector{Int}}} # grids[l + 1][i]: delay trials of node i
     offsets::Vector{Vector{Int}}       # offsets[l + 1][i]: first column of node i
+    edges::Vector{Vector{NTuple{2,Float32}}} # edges[l + 1][i]: (f_start, f_end) of node i
     ncols::Vector{Int}                 # columns (rows of trials) per level
     lengths::Vector{Int}               # samples per row, per level
     ops::Vector{Vector{MergeOp}}       # ops[l + 1], for l ≥ 1
@@ -164,6 +165,7 @@ function FDMTPlan(f_min, f_max, nchans::Integer, nsamps::Integer, tsamp,
 
     grids = Vector{Vector{Vector{Int}}}(undef, niters + 1)
     offsets = Vector{Vector{Int}}(undef, niters + 1)
+    edges = Vector{Vector{NTuple{2,Float32}}}(undef, niters + 1)
     ncols = zeros(Int, niters + 1)
     lengths = zeros(Int, niters + 1)
     ops = [MergeOp[] for _ = 0:niters]
@@ -173,6 +175,7 @@ function FDMTPlan(f_min, f_max, nchans::Integer, nsamps::Integer, tsamp,
     offsets[1] = cumsum([0; length.(grids[1])[1:end-1]]) .+ 1
     ncols[1] = sum(length, grids[1])
     lengths[1] = nsamps
+    edges[1] = [(f = chanfreq(f_min, df, c - 1); (f, f + df)) for c = 1:nchans]
 
     nhist = 0
     absmax = maximum(abs, root)
@@ -183,9 +186,12 @@ function FDMTPlan(f_min, f_max, nchans::Integer, nsamps::Integer, tsamp,
         lengths[l+1] = nsamps + (mode === :full ? dtmax : 0)
         grids[l+1] = active[l+1]
         offsets[l+1] = Vector{Int}(undef, length(nodes))
+        edges[l+1] = Vector{NTuple{2,Float32}}(undef, length(nodes))
         col = 1
         for (i, node) in enumerate(nodes)
             offsets[l+1][i] = col
+            fs, fm, fe = nodefreqs(node, prev, f_min, df)
+            edges[l+1][i] = (fs, fe)
             gt = grids[l][node.tail]
             ot = offsets[l][node.tail]
             if node.head == 0
@@ -197,7 +203,6 @@ function FDMTPlan(f_min, f_max, nchans::Integer, nsamps::Integer, tsamp,
             end
             gh = grids[l][node.head]
             oh = offsets[l][node.head]
-            fs, fm, fe = nodefreqs(node, prev, f_min, df)
             ϕ = cff(fs, fm, fs, fe)
             for dt in grids[l+1][i]
                 dtt = round(Int, Float32(dt) * ϕ)
@@ -222,7 +227,7 @@ function FDMTPlan(f_min, f_max, nchans::Integer, nsamps::Integer, tsamp,
         ncols[l+1] = col - 1
     end
     return FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, mode, df, niters, tree, grids,
-                    offsets, ncols, lengths, ops, nhist)
+                    offsets, edges, ncols, lengths, ops, nhist)
 end
 
 # `df * c + f`, fused into one rounding, as GCC contracts it in dmt's build
