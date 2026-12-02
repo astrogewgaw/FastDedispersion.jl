@@ -4,6 +4,7 @@ export FDMT, FDMTFFT, FDMTPlan, dedisperse, dedisperse!, dms, dts, ndms, output_
        output_nsamps, reset!
 
 include("plan.jl")
+include("stream.jl")
 include("fdmt.jl")
 include("fdmt_fft.jl")
 
