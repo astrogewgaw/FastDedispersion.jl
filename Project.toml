@@ -1,6 +1,6 @@
 name = "FastDedispersion"
 uuid = "cc06def3-2353-4c98-8bd7-2d137bd7be85"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["Ujjwal Panda <ujjwalpanda97@gmail.com> and contributors"]
 
 [workspace]

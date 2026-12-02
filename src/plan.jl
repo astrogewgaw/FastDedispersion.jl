@@ -87,27 +87,32 @@ struct MergeOp
 end
 
 """
-    FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dt_max; dt_min = 0, dt_step = 1, mode = :valid)
-    FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, grid::AbstractVector; mode = :valid)
+    FDMTPlan(fₕ, Δf, nf, δt, dms::AbstractVector; nt, mode = :valid)
+    FDMTPlan(fₕ, Δf, nf, δt, dt_max::Integer; nt, dt_min = 0, dt_step = 1, mode = :valid)
 
-The plan of an FDMT over the band `[f_min, f_max]` (band edges, in MHz) of
-`nchans` channels, for blocks of `nsamps` samples of `tsamp` seconds. The
-delay trials (in samples across the band) are `dt_min:dt_step:dt_max`, or
-`grid`: integers are delay trials, and floating-point numbers are DMs (in
-pc/cm³), each converted to its nearest delay trial. Negative trials are
-supported. The output's trials are [`dts`](@ref), or [`dms`](@ref) in DM.
+The plan of an FDMT of `nf` channels, sampled every `δt` seconds, for blocks of
+`nt` samples. Channel `c` (`1 ≤ c ≤ nf`, the rows of the data) is centred at
+`fₕ - (c - 1) * Δf / nf` MHz, so `fₕ` is the centre of the highest channel and
+`Δf` is the total bandwidth.
+
+The trials are the DMs `dms` (pc cm⁻³), each converted to its nearest delay
+trial (in samples across the band), or the delay trials
+`dt_min:dt_step:dt_max`; a vector of integers is also taken as delay trials.
+Negative trials are supported. The output's trials are [`dts`](@ref), or
+[`dms`](@ref) in DM.
 
 `mode` sets how the edges of a block are treated, as in dmt:
-- `:valid`: `nsamps` outputs per block, with history carried between
+- `:valid`: `nt` outputs per block, with history carried between
   consecutive blocks, so that a stream processed block by block gives the
   same result as processed at once. The first outputs of a stream are partial
   sums over the zeros before it.
 - `:full`: the transform of the block alone, zero outside it, with
-  `nsamps + maximum(abs, dts)` outputs.
-- `:roll`: the block taken as periodic, with `nsamps` outputs.
+  `nt + maximum(abs, dts)` outputs.
+- `:roll`: the block taken as periodic, with `nt` outputs.
 
-All arithmetic of the plan is in single precision, as in dmt, so both give
-the same trials.
+Internally the plan follows dmt: the band is held as its edges `f_min` and
+`f_max`, with channel 1 the lowest, and all its arithmetic is in single
+precision, so both give the same trials.
 """
 struct FDMTPlan
     f_min::Float32
@@ -128,24 +133,45 @@ struct FDMTPlan
     nhist::Int                         # tree history (valid mode), in samples
 end
 
-function FDMTPlan(f_min, f_max, nchans::Integer, nsamps::Integer, tsamp, dt_max::Integer;
+FDMTPlan(fₕ::Real, Δf::Real, nf::Integer, δt::Real, trials::Union{Integer,AbstractVector{<:Real}};
+         nt::Integer, kw...) = fdmtplan(bandedges(fₕ, Δf, nf)..., nf, nt, δt, trials; kw...)
+
+"""
+    bandedges(fₕ, Δf, nf)
+
+The edges `(f_min, f_max)` of the band of `nf` channels whose highest is
+centred at `fₕ`, with total bandwidth `Δf`.
+"""
+function bandedges(fₕ, Δf, nf)
+    Δf > 0 || throw(ArgumentError("Δf = $Δf must be positive."))
+    f_max = Float64(fₕ) + Float64(Δf) / 2nf
+    return f_max - Float64(Δf), f_max
+end
+
+"""
+    fdmtplan(f_min, f_max, nchans, nsamps, tsamp, trials; kw...)
+
+The plan in dmt's conventions: the band as its edges `[f_min, f_max]`, with
+channel 1 the lowest. See [`FDMTPlan`](@ref).
+"""
+function fdmtplan(f_min, f_max, nchans::Integer, nsamps::Integer, tsamp, dt_max::Integer;
                   dt_min::Integer = 0, dt_step::Integer = 1, mode::Symbol = :valid)
     dt_min == 0 && dt_max == 0 && throw(ArgumentError("dt_max and dt_min cannot both be 0."))
     dt_min < dt_max || throw(ArgumentError("dt_min = $dt_min must be less than dt_max = $dt_max."))
     dt_step > 0 || throw(ArgumentError("dt_step = $dt_step must be positive."))
     dt_step ≤ dt_max - dt_min ||
         throw(ArgumentError("dt_step = $dt_step cannot exceed dt_max - dt_min = $(dt_max - dt_min)."))
-    return FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, collect(Int, dt_min:dt_step:dt_max); mode)
+    return fdmtplan(f_min, f_max, nchans, nsamps, tsamp, collect(Int, dt_min:dt_step:dt_max); mode)
 end
 
-function FDMTPlan(f_min, f_max, nchans::Integer, nsamps::Integer, tsamp,
+function fdmtplan(f_min, f_max, nchans::Integer, nsamps::Integer, tsamp,
                   grid::AbstractVector{<:Real}; mode::Symbol = :valid)
     f_min, f_max, tsamp = Float32(f_min), Float32(f_max), Float32(tsamp)
     f_min > 0 || throw(ArgumentError("f_min = $f_min must be positive."))
     f_min < f_max || throw(ArgumentError("f_min = $f_min must be less than f_max = $f_max."))
-    nchans ≥ 2 || throw(ArgumentError("nchans = $nchans must be at least 2."))
-    nsamps > 0 || throw(ArgumentError("nsamps = $nsamps must be positive."))
-    tsamp > 0 || throw(ArgumentError("tsamp = $tsamp must be positive."))
+    nchans ≥ 2 || throw(ArgumentError("nf = $nchans must be at least 2."))
+    nsamps > 0 || throw(ArgumentError("nt = $nsamps must be positive."))
+    tsamp > 0 || throw(ArgumentError("δt = $tsamp must be positive."))
     mode ∈ (:valid, :full, :roll) || throw(ArgumentError("mode must be :valid, :full or :roll."))
     isempty(grid) && throw(ArgumentError("The trial grid must not be empty."))
 
@@ -300,11 +326,19 @@ dms(p::FDMTPlan) = Float32.(dts(p)) .* dmconv(p.f_min, p.f_max, p.tsamp)
 """The number of trials of the output."""
 ndms(p::FDMTPlan) = length(dts(p))
 
-"""The number of output samples per block."""
-output_nsamps(p::FDMTPlan) = p.lengths[end]
+"""
+    nsamples(plan, nt = plan.nt)
+
+The number of output samples from a block of `nt` input samples, which must be
+the plan's block length.
+"""
+function nsamples(p::FDMTPlan, nt::Integer = p.nsamps)
+    nt == p.nsamps || throw(DimensionMismatch("The plan takes blocks of $(p.nsamps) samples, not $nt."))
+    return p.lengths[end]
+end
 
 Base.show(io::IO, p::FDMTPlan) = print(
-    io, "FDMTPlan($(p.nchans) chans × $(p.nsamps) samples → $(ndms(p)) trials, ",
+    io, "FDMTPlan($(p.nchans) channels × $(p.nsamps) samples → $(ndms(p)) trials, ",
     "$(p.niters) levels, mode = :$(p.mode))")
 
 # Run `f(i)` for `i ∈ 1:n`, threaded if there is enough `work` to be worth it.

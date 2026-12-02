@@ -1,11 +1,15 @@
 module FastDedispersion
 
-export FDMT, FDMTFFT, FDMTPlan, dedisperse, dedisperse!, dms, dts, ndms, output_latency,
-       output_nsamps, reset!
+using LinearAlgebra: Adjoint, Transpose
+
+export FDMT, FDMTFFT, FDMTPlan, dms, dts, fastdd, fastdd!, ndms, nsamples, output_latency,
+       reset!
 
 include("plan.jl")
 include("stream.jl")
 include("fdmt.jl")
 include("fdmt_fft.jl")
+include("transpose.jl")
+include("api.jl")
 
 end

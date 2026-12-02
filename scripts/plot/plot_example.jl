@@ -8,21 +8,22 @@ using FastDedispersion
 
 const ROOT = joinpath(@__DIR__, "..", "..")
 
-# The SIGPROC file stores 128 channels from the highest frequency down: reverse
-# them, and put time first (nsamps × nchans).
+# The SIGPROC file stores each spectrum of 128 channels from the highest
+# frequency down: an nf × nt dynamic spectrum.
 raw = open(joinpath(ROOT, "test", "data", "frb.fil")) do s
     seek(s, 360)
     reshape(read(s), 128, :)
 end
-x = Float32.(reverse(permutedims(raw), dims = 2))
-nsamps = size(x, 1)
+I = Float32.(raw)
+nf, nsamps = size(I)
 tsamp = 1.31072e-3
 
 # DMs 900 to 1100, every 0.5. The sweep across 300-500 MHz (29.5 s) is longer
 # than the file (26.8 s): stream a block of zeros after it to flush it out.
-plan = FDMTPlan(300.0, 500.0, 128, nsamps, tsamp, collect(900.0:0.5:1100.0))
+# The band is 300-500 MHz: channels are centred from 500 - 200 / 2nf MHz down.
+plan = FDMTPlan(500.0 - 200.0 / 2nf, 200.0, nf, tsamp, collect(900.0:0.5:1100.0); nt = nsamps)
 fdmt = FDMT(plan)
-y = vcat(dedisperse(fdmt, x), dedisperse(fdmt, zero(x)))
+y = vcat(fastdd(I, fdmt), fastdd(zero(I), fdmt))
 
 # Zoom on the bow tie around the peak. Output times are arrival times at the
 # bottom of the band (300 MHz).

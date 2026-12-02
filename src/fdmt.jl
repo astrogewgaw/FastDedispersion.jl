@@ -19,11 +19,11 @@ any length costs history traffic of at most its length.
 
 """
     FDMT(plan::FDMTPlan; box_smearing = true, fuse = :auto, T = Float32)
-    FDMT(f_min, f_max, nchans, nsamps, tsamp, dt_max_or_grid; box_smearing = true, mode = :valid, kw...)
+    FDMT(fₕ, Δf, nf, δt, dms_or_dt_max; nt, box_smearing = true, mode = :valid, kw...)
 
 An FDMT engine: the plan, its working buffers and, in `:valid` mode, the
-history of the stream. Run it with [`dedisperse!`](@ref); restart a stream
-with [`reset!`](@ref).
+history of the stream. Run it with [`fastdd`](@ref) or [`fastdd!`](@ref);
+restart a stream with [`reset!`](@ref).
 
 With `box_smearing` (the default), each channel contributes the mean of its
 box of `|dt| + 1` samples (the arrival times from its upper to its lower
@@ -79,10 +79,10 @@ function FDMT(plan::FDMTPlan; box_smearing::Bool = true, fuse::Union{Symbol,Inte
                    scratch)
 end
 
-function FDMT(f_min, f_max, nchans::Integer, nsamps::Integer, tsamp, trials;
+function FDMT(fₕ::Real, Δf::Real, nf::Integer, δt::Real, trials;
               box_smearing::Bool = true, fuse::Union{Symbol,Integer} = :auto,
               T::Type{<:AbstractFloat} = Float32, kw...)
-    return FDMT(FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, trials; kw...); box_smearing, fuse, T)
+    return FDMT(FDMTPlan(fₕ, Δf, nf, δt, trials; kw...); box_smearing, fuse, T)
 end
 
 """
@@ -99,7 +99,7 @@ end
 dts(f::FDMT) = dts(f.plan)
 dms(f::FDMT) = dms(f.plan)
 ndms(f::FDMT) = ndms(f.plan)
-output_nsamps(f::FDMT) = output_nsamps(f.plan)
+nsamples(f::FDMT, nt::Integer = f.plan.nsamps) = nsamples(f.plan, nt)
 
 Base.show(io::IO, f::FDMT{T}) where {T} =
     print(io, "FDMT{$T}($(f.plan), box_smearing = $(f.box), fuse = $(f.fuse))")
@@ -188,21 +188,10 @@ end
 
 # ---- execution ----
 
-"""
-    dedisperse!(out, engine, x) -> out
-
-Run the FDMT on the block `x` (`nsamps × nchans`, time fastest, channel 1 the
-lowest in frequency) and write the result to `out`
-(`output_nsamps(engine) × ndms(engine)`). Output sample `t` of trial `d` is
-referenced to the arrival time at `f_min`. In `:valid` mode, consecutive
-calls process consecutive blocks of one stream.
-"""
-function dedisperse!(out::DenseMatrix{T}, f::FDMT{T}, x::AbstractMatrix{<:Real}) where {T}
+function _fastdd!(out::DenseMatrix{T}, f::FDMT{T}, x::AbstractMatrix{<:Real}) where {T}
     p = f.plan
-    size(x) == (p.nsamps, p.nchans) ||
-        throw(DimensionMismatch("x is $(size(x)), the plan expects $((p.nsamps, p.nchans))."))
-    size(out) == (output_nsamps(p), ndms(p)) ||
-        throw(DimensionMismatch("out is $(size(out)), expected $((output_nsamps(p), ndms(p)))."))
+    size(out) == (nsamples(p), ndms(p)) ||
+        throw(DimensionMismatch("out is $(size(out)), expected $((nsamples(p), ndms(p)))."))
 
     L, F = p.niters, f.fuse
     level(l) = l == L ? vec(out) : f.bufs[l%2+1]
@@ -225,14 +214,6 @@ function dedisperse!(out::DenseMatrix{T}, f::FDMT{T}, x::AbstractMatrix{<:Real})
     return out
 end
 
-"""
-    dedisperse(engine, x) -> Matrix
-
-The allocating form of [`dedisperse!`](@ref).
-"""
-function dedisperse(f::FDMT{T}, x::AbstractMatrix{<:Real}) where {T}
-    return dedisperse!(Matrix{T}(undef, output_nsamps(f), ndms(f)), f, x)
-end
 
 # Run `f(i, task)` for i in 1:n on all threads, handing out i dynamically; the
 # task index selects per-task scratch.

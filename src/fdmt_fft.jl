@@ -43,10 +43,10 @@ const GUARD = 64
 
 """
     FDMTFFT(plan::FDMTPlan; box_smearing = true, fractional = true, T = Float32, flags = FFTW.MEASURE)
-    FDMTFFT(f_min, f_max, nchans, nsamps, tsamp, dt_max_or_grid; box_smearing = true, fractional = true, mode = :valid, kw...)
+    FDMTFFT(fₕ, Δf, nf, δt, dms_or_dt_max; nt, box_smearing = true, fractional = true, mode = :valid, kw...)
 
 An FDMT engine that runs the tree in the Fourier domain, as dmt's FDMTFFT.
-Use it as an [`FDMT`](@ref): [`dedisperse!`](@ref), [`reset!`](@ref).
+Use it as an [`FDMT`](@ref): [`fastdd`](@ref), [`fastdd!`](@ref), [`reset!`](@ref).
 
 With `fractional` (the default) each merge delays its higher-frequency child
 by a real-valued shift (band-limited interpolation), instead of the
@@ -163,10 +163,10 @@ function FDMTFFT(plan::FDMTPlan; box_smearing::Bool = true, fractional::Bool = t
                    outspec, l0chan, l0shift, fuse, groups, hist, fwd, bwd, rscratch, cscratch, work)
 end
 
-function FDMTFFT(f_min, f_max, nchans::Integer, nsamps::Integer, tsamp, trials;
+function FDMTFFT(fₕ::Real, Δf::Real, nf::Integer, δt::Real, trials;
                  box_smearing::Bool = true, fractional::Bool = true,
                  T::Type{<:AbstractFloat} = Float32, flags = FFTW.MEASURE, kw...)
-    plan = FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, trials; kw...)
+    plan = FDMTPlan(fₕ, Δf, nf, δt, trials; kw...)
     return FDMTFFT(plan; box_smearing, fractional, T, flags)
 end
 
@@ -174,7 +174,7 @@ end
 # overlap-save segments: the FFT length, the segments, the hop, the skip, the
 # zeros before the history, the history and the output latency.
 function geometry(p::FDMTPlan, fractional::Bool, fsupport)
-    nsamps, nout = p.nsamps, output_nsamps(p)
+    nsamps, nout = p.nsamps, nsamples(p)
     reach = max(abs(first(dts(p))), abs(last(dts(p))))
     guard = fractional ? GUARD : 0
     if !fractional || p.mode === :roll
@@ -283,7 +283,7 @@ end
 dts(f::FDMTFFT) = dts(f.plan)
 dms(f::FDMTFFT) = dms(f.plan)
 ndms(f::FDMTFFT) = ndms(f.plan)
-output_nsamps(f::FDMTFFT) = output_nsamps(f.plan)
+nsamples(f::FDMTFFT, nt::Integer = f.plan.nsamps) = nsamples(f.plan, nt)
 
 """
     output_latency(engine)
@@ -378,12 +378,10 @@ function mergeshifts(p::FDMTPlan, box::Bool, fractional::Bool)
     return shifts, maximum(span)
 end
 
-function dedisperse!(out::DenseMatrix{T}, f::FDMTFFT{T}, x::AbstractMatrix{<:Real}) where {T}
+function _fastdd!(out::DenseMatrix{T}, f::FDMTFFT{T}, x::AbstractMatrix{<:Real}) where {T}
     p = f.plan
-    size(x) == (p.nsamps, p.nchans) ||
-        throw(DimensionMismatch("x is $(size(x)), the plan expects $((p.nsamps, p.nchans))."))
-    size(out) == (output_nsamps(p), ndms(p)) ||
-        throw(DimensionMismatch("out is $(size(out)), expected $((output_nsamps(p), ndms(p)))."))
+    size(out) == (nsamples(p), ndms(p)) ||
+        throw(DimensionMismatch("out is $(size(out)), expected $((nsamples(p), ndms(p)))."))
 
     for seg = 0:f.nseg-1
         fft_forward!(f, x, seg * f.hop)
@@ -406,10 +404,6 @@ function dedisperse!(out::DenseMatrix{T}, f::FDMTFFT{T}, x::AbstractMatrix{<:Rea
         end
     end
     return out
-end
-
-function dedisperse(f::FDMTFFT{T}, x::AbstractMatrix{<:Real}) where {T}
-    return dedisperse!(Matrix{T}(undef, output_nsamps(f), ndms(f)), f, x)
 end
 
 # Split 1:n into one chunk per thread, and run f(range, chunk).

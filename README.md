@@ -27,21 +27,25 @@ in the Julia REPL.
 ```julia
 using FastDedispersion
 
-# Band edges f_min and f_max (MHz), nchans channels, blocks of nsamps samples
-# of tsamp seconds, and delay trials 0:dt_max (in samples across the band).
-plan = FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dt_max)
-fdmt = FDMT(plan)
+# I: an nf × nt dynamic spectrum, with the highest frequency channel first.
+# fₕ: centre of the highest channel (MHz), Δf: total bandwidth (MHz),
+# δt: sampling time (s), and the trial DMs dms (pc cm⁻³).
+y = fastdd(I, fₕ, Δf, δt, dms)     # one column per DM
 
-# x: nsamps × nchans, time fastest, channel 1 the lowest in frequency.
-y = dedisperse(fdmt, x)            # output_nsamps(plan) × ndms(plan)
-dedisperse!(y, fdmt, x)            # without allocating
+# For blocks of nt samples, build the plan and the engine once.
+plan = FDMTPlan(fₕ, Δf, nf, δt, dms; nt)
+fdmt = FDMT(plan)
+y = fastdd(I, fdmt)                # nsamples(plan) × ndms(plan)
+fastdd!(y, I, fdmt)                # without allocating
 dms(plan)                          # the DM of each column of y
 ```
 
-Output sample `t` refers to the arrival time at `f_min`. The trials can also be `dt_min:dt_step:dt_max` (via the `dt_min` and `dt_step` keywords), any vector of integer delays, or a vector of DMs, each mapped to its nearest delay. Negative trials work too. The keyword `mode` of the plan sets how the edges of a block are treated, as in `dmt`:
+These conventions are shared with [**`DirectDedispersion.jl`**](https://github.com/astrogewgaw/DirectDedispersion.jl) and its sibling packages. Each channel's samples are read as a contiguous series, so `I` is copied to a time-first layout first, unless it is a lazy transpose of time-first `nt × nf` data, `transpose(It)`, which is used as is.
 
-- `:valid` (the default) gives `nsamps` outputs per block, and keeps history between calls. A stream processed block by block gives the same output as a single call on the whole stream. Call `reset!(fdmt)` to start a new stream.
-- `:full` gives the transform of the block alone, zero outside it, with `nsamps + maximum(abs, dts(plan))` outputs.
+Output sample `t` refers to the arrival time at the bottom of the band. Each DM is mapped to its nearest delay trial (in samples across the band), and `dts(plan)` gives the trials; the trials can also be given as `dt_max`, for `dt_min:dt_step:dt_max` (via the `dt_min` and `dt_step` keywords), or any vector of integer delays. Negative trials work too. The keyword `mode` of the plan sets how the edges of a block are treated, as in `dmt`:
+
+- `:valid` (the default) gives `nt` outputs per block, and keeps history between calls. A stream processed block by block gives the same output as a single call on the whole stream. Call `reset!(fdmt)` to start a new stream.
+- `:full` gives the transform of the block alone, zero outside it, with `nt + maximum(abs, dts(plan))` outputs.
 - `:roll` treats the block as periodic.
 
 `FDMT(plan; box_smearing = true)` makes each channel contribute the mean of its box of `|dt| + 1` samples, a matched filter for the smearing within a channel. Turn it off to keep white noise white, as periodicity searches need.

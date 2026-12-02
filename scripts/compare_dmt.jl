@@ -14,7 +14,12 @@
 # status 1 if any case disagrees. FDMT-FFT goes through FFTs (FFTW on both
 # sides, but not the same plans or summation order), so it is compared by the
 # relative error max |Δ| / max |dmt|.
-using FastDedispersion: FDMT, FDMTFFT, FDMTPlan, dedisperse, dms, dts, ndms, output_latency
+#
+# The plans are built with the internal `fdmtplan`, which takes the band as
+# dmt does, as its edges (exactly, in single precision), and the data is
+# passed to `fastdd` as the nf × nt view, highest channel first, of the same
+# memory.
+using FastDedispersion: FDMT, FDMTFFT, dms, dts, fastdd, fdmtplan, ndms, output_latency
 using PythonCall: pyconvert, pyimport
 using Random: Xoshiro
 
@@ -99,7 +104,7 @@ function compare(eng, f, np, nchans, nsamps, nblocks)
         # dmt's C-order (nchans, nsamps).
         x = randn(rng, Float32, nsamps, nchans)
         ref = permutedims(pyconvert(Matrix{Float32}, eng.execute(np.ascontiguousarray(np.asarray(x).T))))
-        y = dedisperse(f, x)
+        y = fastdd(transpose(view(x, :, nchans:-1:1)), f)
         if size(y) != size(ref)
             println("    shape $(size(y)) vs dmt $(size(ref))")
             return false, Inf32, Inf32
@@ -116,7 +121,7 @@ function main()
     failed = 0
     for (name, band, nchans, nsamps, trials, kw, box, nblocks) in cases()
         eng = dmt_engine(dmtlib, np, band, nchans, nsamps, trials, kw, box)
-        f = FDMT(FDMTPlan(band..., nchans, nsamps, TSAMP, trials; kw...); box_smearing = box)
+        f = FDMT(fdmtplan(band..., nchans, nsamps, TSAMP, trials; kw...); box_smearing = box)
         ok, err, _ = compare(eng, f, np, nchans, nsamps, nblocks)
         ok = ok && err == 0
         failed += !ok
@@ -125,7 +130,7 @@ function main()
     end
     for (name, band, nchans, nsamps, trials, kw, box, frac, nblocks, tol) in fft_cases()
         eng = dmt_engine(dmtlib, np, band, nchans, nsamps, trials, kw, box; fft = frac)
-        f = FDMTFFT(FDMTPlan(band..., nchans, nsamps, TSAMP, trials; kw...);
+        f = FDMTFFT(fdmtplan(band..., nchans, nsamps, TSAMP, trials; kw...);
                     box_smearing = box, fractional = frac)
         ok, _, rel = compare(eng, f, np, nchans, nsamps, nblocks)
         ok = ok && rel ≤ tol && output_latency(f) == pyconvert(Int, eng.output_latency)
