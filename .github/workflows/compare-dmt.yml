@@ -1,0 +1,55 @@
+name: Compare with dmt
+
+# Cross-checks the FDMT against dmt's FDMT (https://github.com/pravirkr/dmt)
+# by running scripts/compare_dmt.jl. CondaPkg.jl builds dmtlib from source
+# (see scripts/CondaPkg.toml); the built environment is cached.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: write # julia-actions/cache prunes old caches
+
+jobs:
+  compare:
+    name: dmt comparison
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Portable dmtlib build, as dmt's own Linux wheels: a cached build must
+      # run on any runner CPU, so no -march=native (some runners have AVX-512,
+      # some do not). x86-64-v3 keeps the AVX2 kernels.
+      DMT_ENABLE_NATIVE_ARCH: "OFF"
+      DMT_CPU_ARCH: x86-64-v3
+      DMT_GPU: "OFF"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: "1"
+
+      - uses: julia-actions/cache@v3
+
+      - name: Cache CondaPkg environment
+        uses: actions/cache@v6
+        with:
+          path: scripts/.CondaPkg
+          key: condapkg-${{ runner.os }}-${{ runner.arch }}-x86-64-v3-${{ hashFiles('scripts/CondaPkg.toml') }}
+
+      - name: Instantiate Julia environment
+        run: julia --project=scripts -e 'using Pkg; Pkg.instantiate()'
+
+      - name: Build Python environment (dmtlib)
+        run: julia --project=scripts -e 'using PythonCall; println(pyimport("dmtlib").__file__)'
+
+      - name: Compare with dmt
+        run: julia --project=scripts --threads=auto scripts/compare_dmt.jl

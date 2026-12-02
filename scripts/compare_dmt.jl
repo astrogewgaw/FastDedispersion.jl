@@ -7,7 +7,9 @@
 #   julia --project=scripts scripts/compare_dmt.jl
 #
 # Both sides plan the same trials (in single precision) and sum in the same
-# order, so trial grids and outputs should agree exactly. "valid"-mode cases
+# order, so trial grids and outputs should agree exactly. That assumes dmtlib
+# is built as in its releases: -ffast-math on a CPU target with FMA (any
+# x86-64-v3 or newer, or ARM64), which FastDedispersion's plan reproduces. "valid"-mode cases
 # stream several consecutive blocks through both. The script exits with
 # status 1 if any case disagrees.
 using FastDedispersion: FDMT, FDMTPlan, dedisperse, dms, dts

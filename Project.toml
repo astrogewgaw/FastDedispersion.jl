@@ -7,4 +7,4 @@ authors = ["Ujjwal Panda <ujjwalpanda97@gmail.com> and contributors"]
 projects = ["test"]
 
 [compat]
-julia = "1.9"
+julia = "1.10"
