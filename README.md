@@ -12,7 +12,7 @@
 
 <div align="justify">
 
-This package implements the **fast DM transform** (**FDMT**), as described in [**Zackay and Ofek (2017)**](https://iopscience.iop.org/article/10.3847/1538-4357/835/1/11), in pure Julia. It started as a port of [**`pyfdmt`**][pyfdmt], written by [**Vincent Morello**][vincent], and produces the same output. The implementation is now organised like [**`dmt`**][dmt]: the tree of sub-bands is planned once, with every shift and row lookup precomputed, and then executed level by level over two preallocated, time-contiguous buffers, with each level threaded across its rows.
+This package implements the **fast DM transform** (**FDMT**) of [**Zackay and Ofek (2017)**](https://iopscience.iop.org/article/10.3847/1538-4357/835/1/11) in pure Julia, both in the time domain and in the Fourier domain (**FDMT-FFT**). It follows [**`dmt`**][dmt] in its conventions and arithmetic, and gives the same output: bit for bit for the FDMT, and to float rounding for FDMT-FFT. [`scripts/compare_dmt.jl`](./scripts/compare_dmt.jl) checks this against `dmtlib`, which [**`CondaPkg.jl`**][condapkg] builds from source. The package started as a port of [**`pyfdmt`**][pyfdmt], written by [**Vincent Morello**][vincent].
 
 Install it by typing and running:
 
@@ -27,32 +27,34 @@ in the Julia REPL.
 ```julia
 using FastDedispersion
 
-# I: nf × nt dynamic spectrum, highest frequency first (any real element type).
-dmt = fastdd(I, fₕ, fₗ, δt, dm₀, dmₙ)          # ndm × nt
+# Band edges f_min and f_max (MHz), nchans channels, blocks of nsamps samples
+# of tsamp seconds, and delay trials 0:dt_max (in samples across the band).
+plan = FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dt_max)
+fdmt = FDMT(plan)
+
+# x: nsamps × nchans, time fastest, channel 1 the lowest in frequency.
+y = dedisperse(fdmt, x)            # output_nsamps(plan) × ndms(plan)
+dedisperse!(y, fdmt, x)            # without allocating
+dms(plan)                          # the DM of each column of y
 ```
 
-To process many blocks of the same shape, plan once and reuse the plan:
+Output sample `t` refers to the arrival time at `f_min`. The trials can also be `dt_min:dt_step:dt_max` (via the `dt_min` and `dt_step` keywords), any vector of integer delays, or a vector of DMs, each mapped to its nearest delay. Negative trials work too. The keyword `mode` of the plan sets how the edges of a block are treated, as in `dmt`:
 
-```julia
-plan = FDMTPlan(nf, nt, fₕ, fₗ, δt, dm₀, dmₙ)  # keywords: T, mode, split
-out = Matrix{Float32}(undef, length(dms(plan)), nt)
-fdmt!(out, plan, I)                         # allocation-free
-dms(plan)                                   # the DM of each row of `out`
-```
+- `:valid` (the default) gives `nsamps` outputs per block, and keeps history between calls. A stream processed block by block gives the same output as a single call on the whole stream. Call `reset!(fdmt)` to start a new stream.
+- `:full` gives the transform of the block alone, zero outside it, with `nsamps + maximum(abs, dts(plan))` outputs.
+- `:roll` treats the block as periodic.
 
-Pass `timemajor = true` to `fdmt!` (with an `nt × ndm` output) to skip the final transpose. Keywords:
-
-- `mode = :roll` (the default) wraps delayed samples around the block, as `circshift` does. `mode = :nowrap` drops them.
-- `split = :pyfdmt` (the default) splits each sub-band at the mean of `f⁻²`, as `pyfdmt` does. `split = :channel` halves it by channel count.
-- `T = Float32` sets the accumulator type.
-
-Start Julia with `-t auto` to use threads. The transform is limited by memory bandwidth, so threads help most on machines with several memory channels.
+`FDMT(plan; box_smearing = true)` makes each channel contribute the mean of its box of `|dt| + 1` samples, a matched filter for the smearing within a channel. Turn it off to keep white noise white, as periodicity searches need.
 
 ### FDMT in the Fourier domain
 
-`fastdd_fft` and `FDMTFFTPlan` run the same tree on the spectra of the channels' time series. Each shift-and-add becomes a multiply-add with a phase ramp, and each output row goes through an inverse FFT. With the default whole-sample shifts, the result equals that of `fastdd` to within roundoff. `fractional = true` uses sub-sample shifts that align the mean timing errors of the two sub-bands at each merge. These do not improve S/N on their own, because most of the remaining error comes from each sub-band's DM row being rounded to a whole-sample delay. This engine is slower than `fastdd`; it is there for sub-sample delays, not speed. With `mode = :nowrap`, the time series are zero-padded to avoid wrap-around.
+`FDMTFFT(plan)` runs the same tree on the spectra of the channels' time series, as `dmt`'s FDMTFFT does. Each shift-and-add becomes a multiply-add with a phase ramp, and long blocks are transformed in overlap-save segments. By default every merge delays its upper sub-band by a fractional (least-squares) shift, which is band-limited interpolation, instead of a whole number of samples. In `:valid` mode the output then lags the input by `output_latency(engine)` (64) samples. With `fractional = false`, the result equals the FDMT's. This engine is slower than `FDMT`.
 
-Here is an example of the DM transform, obtained via `FastDedispersion.jl`, from 30 seconds of simulated FRB data. The FRB has a DM of 1000 pc cm $^{-3}$, and an arrival time of 5 seconds, and was dedispersed from 900 to 1100 pc cm $^{-3}$. Note that the plot is zoomed-in, so that we may easily see the expected bow-tie pattern:
+### Performance
+
+Start Julia with `-t auto` to use threads. [`benchmark/bench.jl`](./benchmark/bench.jl) times both engines. On one core of a laptop (Ryzen 5 220), 1024 channels × 65536 samples to 1501 trials take 0.5 s with `FDMT` and 1.6 s with `FDMTFFT`. `dmt` takes 0.26 s and 0.63 s, using level fusion and cache tiling that this package does not do yet. The transform is limited by memory bandwidth, so threads help most on machines with several memory channels.
+
+Here is an example of the DM transform, obtained with an earlier version of `FastDedispersion.jl`, from 30 seconds of simulated FRB data. The FRB has a DM of 1000 pc cm $^{-3}$, and an arrival time of 5 seconds, and was dedispersed from 900 to 1100 pc cm $^{-3}$. Note that the plot is zoomed-in, so that we may easily see the expected bow-tie pattern:
 
 <br/>
 
@@ -68,6 +70,7 @@ The simulation was carried out using the [**`simulateSearch`**](https://bitbucke
 [pyfdmt]: https://bitbucket.org/vmorello/pyfdmt
 [fdmtjl]: https://github.com/kiranshila/FastDMTransform.jl
 [dmt]: https://github.com/pravirkr/dmt
+[condapkg]: https://github.com/JuliaPy/CondaPkg.jl
 [gitmoji_badge]: https://img.shields.io/badge/gitmoji-%20😜%20😍-FFDD67.svg?style=for-the-badge
 [stars]: https://img.shields.io/github/stars/astrogewgaw/FastDedispersion.jl?style=for-the-badge
 [license]: https://img.shields.io/github/license/astrogewgaw/FastDedispersion.jl?style=for-the-badge
