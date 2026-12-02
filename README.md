@@ -54,7 +54,7 @@ Output sample `t` refers to the arrival time at `f_min`. The trials can also be 
 
 Start Julia with `-t auto` to use threads. [`benchmark/bench.jl`](./benchmark/bench.jl) times both engines. As in `dmt`, the bottom levels of the tree run one channel group at a time in cache, in time tiles in `:valid` mode (`FDMT(plan; fuse = :auto)` picks the depth with `dmt`'s rule). Levels written to main memory use non-temporal stores. On a laptop (Ryzen 5 220), 1024 channels × 65536 samples to 1501 trials in `:valid` mode take 0.24 s on one core (`dmt`: 0.25 s) and 0.14 s on six (`dmt`: 0.16 s). `FDMTFFT` takes 1.6 s on one core (`dmt`: 0.63 s): its cache tiling over frequency bins is not ported yet.
 
-Here is an example of the DM transform, obtained with an earlier version of `FastDedispersion.jl`, from 30 seconds of simulated FRB data. The FRB has a DM of 1000 pc cm $^{-3}$, and an arrival time of 5 seconds, and was dedispersed from 900 to 1100 pc cm $^{-3}$. Note that the plot is zoomed-in, so that we may easily see the expected bow-tie pattern:
+Here is the DM transform of 30 seconds of simulated FRB data, made with `FDMT` by [`scripts/plot/plot_example.jl`](./scripts/plot/plot_example.jl). The FRB has a DM of 1000 pc cm $^{-3}$, arrives at 5 seconds at the top of the 300 to 500 MHz band, and was dedispersed from 900 to 1100 pc cm $^{-3}$. Times are arrival times at 300 MHz, and the plot is zoomed in on the expected bow-tie pattern:
 
 <br/>
 

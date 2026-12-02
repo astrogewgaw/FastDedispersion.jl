@@ -1,0 +1,6 @@
+[deps]
+CairoMakie = "13f3f980-e62b-5c42-98c6-ff1f3baf88f0"
+FastDedispersion = "cc06def3-2353-4c98-8bd7-2d137bd7be85"
+
+[sources]
+FastDedispersion = {path = "../.."}
