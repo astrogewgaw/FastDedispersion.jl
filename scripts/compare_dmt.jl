@@ -1,4 +1,4 @@
-# Cross-check against dmt's FDMT (https://github.com/pravirkr/dmt).
+# Cross-check against dmt's FDMT and FDMTFFT (https://github.com/pravirkr/dmt).
 #
 # Not part of the test suite. scripts/CondaPkg.toml has CondaPkg.jl build
 # dmtlib from source; the first run takes a few minutes.
@@ -11,8 +11,10 @@
 # is built as in its releases: -ffast-math on a CPU target with FMA (any
 # x86-64-v3 or newer, or ARM64), which FastDedispersion's plan reproduces. "valid"-mode cases
 # stream several consecutive blocks through both. The script exits with
-# status 1 if any case disagrees.
-using FastDedispersion: FDMT, FDMTPlan, dedisperse, dms, dts
+# status 1 if any case disagrees. FDMT-FFT goes through FFTs (FFTW on both
+# sides, but not the same plans or summation order), so it is compared by the
+# relative error max |Δ| / max |dmt|.
+using FastDedispersion: FDMT, FDMTFFT, FDMTPlan, dedisperse, dms, dts, ndms, output_latency
 using PythonCall: pyconvert, pyimport
 using Random: Xoshiro
 
@@ -47,15 +49,65 @@ function cases()
     ]
 end
 
-function dmt_engine(dmtlib, np, (F_MIN, F_MAX), nchans, nsamps, trials, kw, box)
+# FDMT-FFT cases: as above, plus fractional delays, and the tolerance on the
+# relative error.
+function fft_cases()
+    return [
+        ("FFT valid, int", L_BAND, 64, 2048, 300, (mode = :valid,), true, false, 3, 1e-5),
+        ("FFT full, int", L_BAND, 64, 2048, 300, (mode = :full,), true, false, 1, 1e-5),
+        ("FFT roll, int", L_BAND, 64, 2048, 300, (mode = :roll,), false, false, 1, 1e-5),
+        ("FFT valid, frac", L_BAND, 64, 2048, 300, (mode = :valid,), true, true, 3, 1e-5),
+        ("FFT valid, frac, no box", L_BAND, 64, 2048, 300, (mode = :valid,), false, true, 3, 1e-5),
+        ("FFT full, frac", L_BAND, 64, 2048, 300, (mode = :full,), true, true, 1, 1e-5),
+        ("FFT roll, frac", L_BAND, 64, 2048, 300, (mode = :roll,), true, true, 1, 1e-5),
+        ("FFT 100 chans, frac", ODD_BAND, 100, 1500, 400, (mode = :valid,), true, true, 3, 1e-5),
+        ("FFT negative dts, frac", L_BAND, 64, 2048, 150, (mode = :valid, dt_min = -150), true, true, 2, 1e-5),
+        ("FFT DM grid, frac", P_BAND, 128, 4096, Float32.(10:0.5:60), (mode = :valid,), true, true, 2, 1e-5),
+        # Long blocks go through overlap-save segments, chosen by the same
+        # cost model on both sides (with fractional delays, the segments
+        # change the output by the interpolation kernel's tail past the guard).
+        ("FFT long block, int", L_BAND, 256, 65536, 500, (mode = :valid,), true, false, 2, 1e-5),
+        ("FFT long block, frac", L_BAND, 256, 65536, 500, (mode = :valid,), true, true, 2, 1e-5),
+        ("FFT long full, frac", L_BAND, 256, 65536, 500, (mode = :full,), true, true, 1, 1e-5),
+    ]
+end
+
+function dmt_engine(dmtlib, np, (F_MIN, F_MAX), nchans, nsamps, trials, kw, box; fft = nothing)
     pykw = Dict{Symbol,Any}(:mode => String(kw.mode), :use_box_smearing => box, :nthreads => 4)
+    engine = fft === nothing ? dmtlib.FDMT : dmtlib.FDMTFFT
+    fft === nothing || (pykw[:fractional_delays] = fft)
     if trials isa AbstractVector
         pykw[:dm_grid] = np.asarray(trials)
-        return dmtlib.FDMT(F_MIN, F_MAX, nchans, nsamps, TSAMP; pykw...)
+        return engine(F_MIN, F_MAX, nchans, nsamps, TSAMP; pykw...)
     end
     haskey(kw, :dt_min) && (pykw[:dt_min] = kw.dt_min)
     haskey(kw, :dt_step) && (pykw[:dt_step] = kw.dt_step)
-    return dmtlib.FDMT(F_MIN, F_MAX, nchans, nsamps, TSAMP, trials; pykw...)
+    return engine(F_MIN, F_MAX, nchans, nsamps, TSAMP, trials; pykw...)
+end
+
+# Run both on `nblocks` consecutive blocks; return whether the shapes and
+# grids agree, and the largest absolute and relative error.
+function compare(eng, f, np, nchans, nsamps, nblocks)
+    ref_dts = pyconvert(Vector{Int}, eng.dt_grid_final)
+    ref_dms = pyconvert(Vector{Float32}, eng.dm_grid_final)
+    ok = dts(f) == ref_dts && dms(f) == ref_dms
+    ok || println("    trial grids differ: $(length(dts(f))) vs dmt $(length(ref_dts))")
+    err, scale = 0.0f0, 0.0f0
+    rng = Xoshiro(nchans + nsamps)
+    for _ = 1:nblocks
+        # x is nsamps × nchans in column-major order: the same memory as
+        # dmt's C-order (nchans, nsamps).
+        x = randn(rng, Float32, nsamps, nchans)
+        ref = permutedims(pyconvert(Matrix{Float32}, eng.execute(np.ascontiguousarray(np.asarray(x).T))))
+        y = dedisperse(f, x)
+        if size(y) != size(ref)
+            println("    shape $(size(y)) vs dmt $(size(ref))")
+            return false, Inf32, Inf32
+        end
+        err = max(err, maximum(abs.(y .- ref)))
+        scale = max(scale, maximum(abs, ref))
+    end
+    return ok, err, err / scale
 end
 
 function main()
@@ -65,30 +117,21 @@ function main()
     for (name, band, nchans, nsamps, trials, kw, box, nblocks) in cases()
         eng = dmt_engine(dmtlib, np, band, nchans, nsamps, trials, kw, box)
         f = FDMT(FDMTPlan(band..., nchans, nsamps, TSAMP, trials; kw...); box_smearing = box)
-
-        ref_dts = pyconvert(Vector{Int}, eng.dt_grid_final)
-        ref_dms = pyconvert(Vector{Float32}, eng.dm_grid_final)
-        ok = dts(f) == ref_dts && dms(f) == ref_dms
-        err = 0.0f0
-        rng = Xoshiro(nchans + nsamps)
-        for _ = 1:nblocks
-            # x is nsamps × nchans in column-major order: the same memory as
-            # dmt's C-order (nchans, nsamps).
-            x = randn(rng, Float32, nsamps, nchans)
-            ref = permutedims(pyconvert(Matrix{Float32}, eng.execute(np.ascontiguousarray(np.asarray(x).T))))
-            y = dedisperse(f, x)
-            if size(y) != size(ref)
-                println("    shape $(size(y)) vs dmt $(size(ref))")
-                ok = false
-                break
-            end
-            err = max(err, maximum(abs.(y .- ref)))
-        end
+        ok, err, _ = compare(eng, f, np, nchans, nsamps, nblocks)
         ok = ok && err == 0
         failed += !ok
-        println(rpad(name, 24), "trials=", rpad(length(ref_dts), 6), "max |Δ| = ", rpad(err, 14),
+        println(rpad(name, 26), "trials=", rpad(ndms(f), 6), "max |Δ| = ", rpad(err, 14),
                 ok ? "ok" : "FAIL")
-        dts(f) == ref_dts || println("    trial grids differ: $(length(dts(f))) vs dmt $(length(ref_dts))")
+    end
+    for (name, band, nchans, nsamps, trials, kw, box, frac, nblocks, tol) in fft_cases()
+        eng = dmt_engine(dmtlib, np, band, nchans, nsamps, trials, kw, box; fft = frac)
+        f = FDMTFFT(FDMTPlan(band..., nchans, nsamps, TSAMP, trials; kw...);
+                    box_smearing = box, fractional = frac)
+        ok, _, rel = compare(eng, f, np, nchans, nsamps, nblocks)
+        ok = ok && rel ≤ tol && output_latency(f) == pyconvert(Int, eng.output_latency)
+        failed += !ok
+        println(rpad(name, 26), "trials=", rpad(ndms(f), 6), "rel err = ", rpad(Float32(rel), 14),
+                ok ? "ok" : "FAIL")
     end
     println(failed == 0 ? "All cases agree with dmt." : "$failed case(s) disagree with dmt.")
     return failed == 0
