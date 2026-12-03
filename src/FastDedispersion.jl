@@ -1,7 +1,5 @@
 module FastDedispersion
 
-using LinearAlgebra: Adjoint, Transpose
-
 export FDMT, FDMTFFT, FDMTPlan, dms, dts, fastdd, fastdd!, ndms, nsamples, output_latency,
        reset!
 
