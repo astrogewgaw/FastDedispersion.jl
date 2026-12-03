@@ -58,13 +58,32 @@ Output sample `t` refers to the arrival time at the bottom of the band. Each DM 
 
 Start Julia with `-t auto` to use threads. [`benchmark/bench.jl`](./benchmark/bench.jl) times both engines. As in `dmt`, the bottom levels of the tree run one channel group at a time in cache, in time tiles in `:valid` mode (`FDMT(plan; fuse = :auto)` picks the depth with `dmt`'s rule). Levels written to main memory use non-temporal stores. On a laptop (Ryzen 5 220), 1024 channels × 65536 samples to 1501 trials in `:valid` mode take 0.24 s on one core (`dmt`: 0.25 s) and 0.14 s on six (`dmt`: 0.16 s). `FDMTFFT` runs the whole tree one tile of 16 frequency bins at a time in cache, as `dmt` does: the same block takes 0.58 s on one core (`dmt`: 0.53 s) and 0.37 s on six (`dmt`: 0.28 s). Its FFTs are planned with `FFTW.MEASURE` by default, which takes a few seconds per transform length (once per session); pass `flags = FFTW.ESTIMATE` to build engines quickly.
 
-Here is the DM transform of 30 seconds of simulated FRB data, made with `FDMT` by [`scripts/plot/plot_example.jl`](./scripts/plot/plot_example.jl). The FRB has a DM of 1000 pc cm $^{-3}$, arrives at 5 seconds at the top of the 300 to 500 MHz band, and was dedispersed from 900 to 1100 pc cm $^{-3}$. Times are arrival times at 300 MHz, and the plot is zoomed in on the expected bow-tie pattern:
+## Example
+
+Here is the DM transform of **FRB 010724**, the [**Lorimer burst**](https://doi.org/10.1126/science.1147532), made with `FDMT` from 275 to 475 pc cm$^{-3}$ and zoomed in on the bow tie around the burst. Times are arrival times at the bottom of the band, 1230 MHz: the burst reaches 1516.5 MHz 0.689 s in, and 1230 MHz about 0.35 s later:
 
 <br/>
 
-![Plot: Example dedispersed time series via FastDedispersion.jl](./assets/example_dmt.png)
+![Plot: DM transform of FRB 010724 via FastDedispersion.jl](./assets/frb010724_fastdd.png)
 
-The simulation was carried out using the [**`simulateSearch`**](https://bitbucket.csiro.au/projects/PSRSOFT/repos/simulatesearch/browse) library. The corresponding data file, in the SIGPROC filterbank format, is included in this package as a part of its testing suite [**here**](./test/data/frb.fil).
+The data are 2 seconds around the burst from beam 7 of the Parkes multibeam receiver, which recorded 96 channels of 3 MHz, from 1230 to 1518 MHz, with 1-bit samples every millisecond. The burst saturated the digitisers in beam 6, the brightest, so beam 7 is used instead. The data come from the [**Parkes archival FRB data**](https://dmc.datacentral.org.au/dataset/parkes-frbs-archival-data) released by Evan Keane, and are included in this package, whose tests also run on them, as a SIGPROC filterbank file [**here**](./test/data/frb010724.fil):
+
+```julia
+using FastDedispersion
+
+# Skip the SIGPROC header: the data are 2000 samples of 96 8-bit channels.
+data = read("test/data/frb010724.fil")
+I = reshape(data[end-96*2000+1:end], 96, :)
+plan = FDMTPlan(1516.5, 288.0, 96, 1e-3, collect(275.0:1.0:475.0); nt = size(I, 2))
+y = fastdd(I, FDMT(plan))                          # one column per DM
+```
+
+The plot can be made again with [**this script**](./scripts/plot/plot_example.jl):
+
+```bash
+julia --project=scripts/plot -e 'using Pkg; Pkg.instantiate()'
+julia --project=scripts/plot scripts/plot/plot_example.jl
+```
 
 </div>
 

@@ -4,16 +4,6 @@ using FastDedispersion
 const FD = FastDedispersion
 const EST = FD.FFTW.ESTIMATE   # quick FFT plans for the many test engines
 
-# The SIGPROC file stores each spectrum from the highest channel down: an
-# nf × nt dynamic spectrum, as `fastdd` takes it.
-function readfil()
-    raw = open(joinpath(@__DIR__, "data", "frb.fil")) do s
-        seek(s, 360)
-        reshape(read(s), 128, :)
-    end
-    return Float32.(raw)
-end
-
 # The tests below build their data and references in the engines' internal
 # layout (dmt's): `x` is nsamps × nchans, time first, with channel 1 the
 # lowest, over a band given by its edges. `wf(x)` is the same data as the
@@ -66,6 +56,11 @@ function direct(p::FDMTPlan, x, d; box = true, nout = size(x, 1))
     end
     return y
 end
+
+# FRB 010724, the Lorimer burst: 2 s of Parkes data around the burst, at a DM
+# of 375 pc cm⁻³. After its SIGPROC header come 2000 spectra of 96 channels of
+# 3 MHz, highest first (centred at 1516.5 MHz), one every millisecond.
+lorimer() = reshape(read(joinpath(@__DIR__, "data", "frb010724.fil"))[end-96*2000+1:end], 96, :)
 
 @testset "FastDedispersion.jl" begin
     @testset "Plan" begin
@@ -165,21 +160,6 @@ end
         @test_throws ArgumentError FDMT(plan(1200, 1600, 64, 1000, 1e-3, 200; mode); fuse = :foo)
     end
 
-    @testset "FRB in frb.fil" begin
-        I = readfil()
-        # Channels centred from 500 MHz down, over 200 MHz.
-        p = FDMTPlan(500.0 - 200.0 / 256, 200.0, 128, 1.31072e-3, collect(950.0:0.5:1050.0);
-                     nt = size(I, 2))
-        f = FDMT(p)
-        # The sweep (29.5 s) is longer than the file: flush it with zeros.
-        y = vcat(fastdd(I, f), fastdd(zero(I), f))
-        t, d = Tuple(argmax(y))
-        @test dms(p)[d] ≈ 1000 atol = 5
-        # Arrival at 500 MHz is 5 s; output times refer to f_min = 300 MHz.
-        delay = FD.KDM * 1000 * (300.0^-2 - 500.0^-2)
-        @test (t - 1) * 1.31072e-3 ≈ 5 + delay atol = 0.1
-    end
-
     @testset "FDMT-FFT, integer delays ($mode)" for mode in (:valid, :full, :roll)
         x = randn(Xoshiro(4), Float32, 1500, 64)
         p = plan(1200, 1600, 64, 1500, 1e-3, 300; dt_min = -30, mode)
@@ -254,5 +234,18 @@ end
         # Integer input is converted exactly.
         xi = rand(Xoshiro(1), UInt8, 2048, 128)
         @test fdd(reset!(f), xi) == fdd(reset!(f), Float32.(xi))
+    end
+
+    @testset "FRB 010724, the Lorimer burst" begin
+        I = lorimer()
+        p = FDMTPlan(1516.5, 288.0, 96, 1e-3, collect(275.0:1.0:475.0); nt = size(I, 2))
+        y = fastdd(I, FDMT(p))
+        t, d = Tuple(argmax(y))
+        dm = dms(p)[d]
+        @test abs(dm - 375) ≤ 10
+        # The burst peaks 0.689 s in at 1516.5 MHz; output times refer to the
+        # bottom of the band, 1230 MHz.
+        delay = FD.KDM * dm * (1230.0^-2 - 1516.5^-2) / 1e-3
+        @test abs((t - 1) - (689 + delay)) ≤ 3
     end
 end
